@@ -70,6 +70,27 @@ and accepts the old parameter keys, so `fcc_run_linux.py` and
   (`myRootDir`, `myProcessId`, `matchingRules`, `converterOutputs`) and
   commented-out debug code.
 
+### fcc_run_linux.py
+
+Same command line options as before (`--output`, `--exec`, `--loop`,
+`--pattern`, `--hostname`, `--ncpu`, `--help`).
+
+- The pid file is no longer left behind when fcc exits early (`--help`,
+  unknown option, missing crawl root, broken config, ...); a leftover pid
+  file blocked every following start. It is now created only after the
+  options are parsed and is always removed (`try/finally`).
+- The pid file is created atomically (`O_EXCL`), so two runs starting at
+  the same time can no longer both start.
+- `--help` and `-h` crashed with `NameError: usage`; option parsing now
+  uses `argparse`, which also checks that `--ncpu` is an integer.
+- No more misleading "creating ... failed" message when the pid file
+  already exists.
+- Shebang `#!/usr/bin/env python3`, raw-string regex patterns, type
+  annotations (`mypy --strict` passes), and the new parameter names
+  (`set_parameter`, `output_file`, `pattern`).
+- The previously declared short options `-o`, `-e`, `-p`, `-l` were never
+  handled and are gone; only `-h` remains.
+
 ### Known issues
 
 - `--hostname` is stored but not used; matching always uses the real
