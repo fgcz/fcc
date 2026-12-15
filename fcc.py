@@ -95,13 +95,19 @@ import sys
 import re
 import xml.dom.minidom
 import multiprocessing
+import multiprocessing.pool
 import logging
 import logging.handlers
 import hashlib
 import tempfile
+from types import FrameType
+from typing import Any, Dict, List, Optional, Tuple
+
+# a converter rule / file details record: attribute name -> value
+Rule = Dict[str, str]
 
 
-def create_logger(name="fcc", address=("130.60.193.21", 514)):
+def create_logger(name: str = "fcc", address: Tuple[str, int] = ("130.60.193.21", 514)) -> logging.Logger:
     """
     create a logger object
     """
@@ -118,13 +124,16 @@ def create_logger(name="fcc", address=("130.60.193.21", 514)):
 logger = create_logger()
 
 class FgczCrawl(object):
-    def __init__(self, pattern=None, max_time_diff=None, min_time_diff=300):
+    def __init__(self, pattern: Optional[List[str]] = None, max_time_diff: Optional[int] = None,
+                 min_time_diff: int = 300) -> None:
         """
         """
-        self.para = {}
+        self.para: Dict[str, int] = {}
 
-        self.pattern_list = pattern
-        if pattern is None:
+        self.pattern_list: List[str]
+        if pattern is not None:
+            self.pattern_list = pattern
+        else:
             self.pattern_list = ['/srv/www/htdocs/Data2San',
                                  'p[0-9]{3,4}',
                                  'Proteomics|Metabolomics',
@@ -141,18 +150,16 @@ class FgczCrawl(object):
             self.para['max_time_diff'] = 60 * 60 * 24 * 7 * 5  # five week
         self.para['min_size'] = 100 * 1024  # 100K Bytes
 
-    def dfs_(self, path, idx):
-        res = list()
+    def dfs_(self, path: str, idx: int) -> List[str]:
+        res: List[str] = list()
 
         try:
             file_list = os.listdir(path)
         except:
             print (path)
-            res
+            return res
 
-        file_list = filter(self.regex_list[idx].match, file_list)
-
-        for f in file_list:
+        for f in filter(self.regex_list[idx].match, file_list):
             new_path = os.path.normpath("{0}/{1}".format(path, f))
             if os.path.isdir(new_path) and idx < len(self.regex_list) - 1:
                 res.extend(self.dfs_(new_path, idx + 1))
@@ -162,25 +169,25 @@ class FgczCrawl(object):
         
 	
 	#logger.info("min_time_diff={}".format(self.para['min_time_diff']))
-        res = filter(lambda f: os.path.isfile(f) or os.path.isdir(f), res)
+        res = list(filter(lambda f: os.path.isfile(f) or os.path.isdir(f), res))
         try:
-            res = filter(lambda f: time.time() - os.path.getctime(f) > self.para[
-                     'min_time_diff'] and time.time() - os.path.getctime(f) < self.para['max_time_diff'], res)
+            res = list(filter(lambda f: time.time() - os.path.getctime(f) > self.para[
+                     'min_time_diff'] and time.time() - os.path.getctime(f) < self.para['max_time_diff'], res))
         except:
             print("DEBUG filter1: {}".format(sys.exc_info()[0]))
             raise		
 
         try:
-            res = filter(lambda f: os.path.getsize(f) >
-                     self.para['min_size'] or os.path.isdir(f), res)
+            res = list(filter(lambda f: os.path.getsize(f) >
+                     self.para['min_size'] or os.path.isdir(f), res))
         except:
             print("DEBUG filter2: {}".format(sys.exc_info()[0]))
             raise		
 
-        return list(res)
+        return res
 
     @property
-    def run(self):
+    def run(self) -> List[str]:
         """
         traverse file system.
 
@@ -195,7 +202,7 @@ class FgczCrawl(object):
 
         return files
 
-def signal_handler(signal, frame):
+def signal_handler(signal: int, frame: Optional[FrameType]) -> None:
     pidfile = "{0}/fcc.pid".format(tempfile.gettempdir())
 
     if os.path.isfile(pidfile):
@@ -209,10 +216,11 @@ def signal_handler(signal, frame):
     sys.exit(1)
 
 
-def myExecWorker0(cmdLine):
+def myExecWorker0(cmdLine: str) -> List[str]:
     signal.signal(signal.SIGINT, signal_handler)
     myPid = "-1"
-    rcode = "-1"
+    rcode = -1
+    tStart = tStop = time.time()
     try:
         logger.info("exec|cmd='" + str(cmdLine) + "'")
         tStart = time.time()
@@ -228,24 +236,24 @@ def myExecWorker0(cmdLine):
     return [cmdLine]
 
 
-def walkOnError(e):
+def walkOnError(e: OSError) -> None:
     logger.error(e)
     print(e)
     sys.exit(1)
 
 
 
-def parseConfig(xml):
+def parseConfig(xml: xml.dom.minidom.Document) -> List[Rule]:
     """
     parse the XML config data.
     """
 
     logger.info("parsing xml")
-    converterDict = dict()
-    rulesList = list()
+    converterDict: Dict[str, Rule] = dict()
+    rulesList: List[Rule] = list()
 
     for i in xml.getElementsByTagName("converter"):
-        converter = dict()
+        converter: Rule = dict()
         try:
             # hard constraints
             for a in ("converterID", "converterDir", "converterCmd", "toFileExt"):
@@ -266,7 +274,7 @@ def parseConfig(xml):
             continue
 
     for i in xml.getElementsByTagName("rule"):
-        rule = dict()
+        rule: Rule = dict()
         try:
             converter = converterDict[i.attributes['converterID'].value]
             for a in ("converterDir", "converterCmd", "converterOptions", "toFileExt", "fromFileExt", "hostname"):
@@ -284,7 +292,7 @@ def parseConfig(xml):
     return rulesList
 
 
-def getDetailsFromFilePath(filePath):
+def getDetailsFromFilePath(filePath: str) -> Rule:
     """
     The methode assumes standard FGCZ naming convention, meaning the project, instrument, user, date
     information are included in the path.
@@ -294,7 +302,7 @@ def getDetailsFromFilePath(filePath):
     """
     regex = re.compile(
         ".*(p[0-9]+)[\\\\/](Metabolomics|Proteomics)[\\\\/]([A-Z0-9]+_[0-9]+)[\\\\/]([a-z]+)_(20[0-9][0-9][01][0-9][0123][0-9])[-0-9a-zA-Z_\/\.\\\]*(\.[a-zA-Z0-9]+)$")
-    fileDetails = dict()
+    fileDetails: Rule = dict()
 
     result = regex.match(filePath)
 
@@ -309,13 +317,13 @@ def getDetailsFromFilePath(filePath):
     return fileDetails
 
 
-def matchFileToRules(fileDetails, rulesList, myHostname=None):
+def matchFileToRules(fileDetails: Rule, rulesList: List[Rule], myHostname: Optional[str] = None) -> List[Rule]:
     """
     returns rules that are matched to instrument RAW-files.
     NOTE: date cmp function assumes YYYYMMDD!
     TODO: check if there are *EMPTY* elements in the returned list.
     """
-    matchedRules = list()
+    matchedRules: List[Rule] = list()
     if myHostname is None:
         myHostname = str(socket.gethostbyaddr(socket.gethostname())[0].split('.')[0])
     try:
@@ -380,19 +388,19 @@ def matchFileToRules(fileDetails, rulesList, myHostname=None):
     return matchedRules
 
 
-def createSystemBatch(fromFileName, toFileName, converter):
+def createSystemBatch(fromFileName: str, toFileName: str, converter: Rule) -> str:
     return "{0} {1} {2} {3}".format(converter["converterCmd"],
                                     converter["converterOptions"], fromFileName, toFileName)
 
 
-def usage():
+def usage() -> None:
     pass
 
 
 class Fcc:
     """
     """
-    parameters = {'config_url': "http://fgcz-ms.uzh.ch/config/fcc_config.xml",
+    parameters: Dict[str, Any] = {'config_url': "http://fgcz-ms.uzh.ch/config/fcc_config.xml",
                  'crawl_pattern': ['/srv/www/htdocs/Data2San/',
                         'p[0-9]{2,4}', 'Metabolomics',
                         '(GCT)_[0-9]',
@@ -409,29 +417,31 @@ class Fcc:
     myHostname = "{0}".format(socket.gethostbyaddr(socket.gethostname())[0].split('.')[0])
 
     signal.signal(signal.SIGINT, signal_handler)
-    myRootDir = None
-    myOutputFile = None
+    myRootDir: Optional[str] = None
+    myOutputFile: Optional[str] = None
     myPattern = ".*"
-    matchingRules = list()
-    converterOutputs = list()
+    matchingRules: List[Rule] = list()
+    converterOutputs: List[str] = list()
+    rulesList: List[Rule] = list()
+    pool: multiprocessing.pool.Pool
 
     # to save MD5 of all considered commandline
-    processedCmdMD5Dict = dict()
+    processedCmdMD5Dict: Dict[str, str] = dict()
 
 
-    def __init__(self):
+    def __init__(self) -> None:
         logger.info("fcc started ...")
         self.processedCmdMD5Dict = dict()
         print ("using syslog as log.")
 
-    def set_para(self, key, value):
+    def set_para(self, key: str, value: Any) -> None:
         """ class parameter setting """
         self.parameters[key] = value
         #if key is 'pattern':
         #    self.regex = re.compile(self.parameters['pattern'])
 
 
-    def read_config(self, url=''):
+    def read_config(self, url: str = '') -> Optional[List[Rule]]:
         """
         reads the xml config file in each iteration to
         manage updated rules of the fcc_config.xml file.
@@ -459,14 +469,14 @@ class Fcc:
             logger.error("could not parse xml configuration")
             return None
 
-    def process(self, file):
+    def process(self, file: str) -> None:
         """
         computes a match and executes cmd (add to spool dir)
         
         :return:
         """
         # countDict is used for some kind of rule check. TODO(cp):??
-        countDict = dict()
+        countDict: Dict[str, int] = dict()
 
         file = os.path.normpath(file)
        
@@ -529,7 +539,7 @@ class Fcc:
                             logger.info("added|cmd='{}' to pool".format(candCmdLine))
 
 
-    def run(self):
+    def run(self) -> bool:
         """
 
         :return:
@@ -537,7 +547,7 @@ class Fcc:
         crawler = FgczCrawl(pattern=self.parameters['crawl_pattern'], max_time_diff=self.parameters['max_time_diff'], min_time_diff=self.parameters['min_time_diff'])
 
         if not os.path.exists(os.path.normpath(self.parameters['crawl_pattern'][0])):
-            logger.error("{0} does not exsist.".format(self.parameters('crawl_pattern')[0]))
+            logger.error("{0} does not exsist.".format(self.parameters['crawl_pattern'][0]))
             sys.exit(1)
 
         if not 'myOutputFile' in self.parameters:
@@ -563,8 +573,8 @@ class Fcc:
             sys.exit(1)
 
         while True:
-            logger.info("number of pending jobs in queue is {}.".format(len(self.pool._cache.keys())))
-            self.rulesList = self.read_config(self.parameters['config_url'])
+            logger.info("number of pending jobs in queue is {}.".format(len(self.pool._cache.keys())))  # type: ignore[attr-defined]
+            self.rulesList = self.read_config(self.parameters['config_url']) or []
             logger.debug("found {0} rules in {1}".format(len(self.rulesList), self.parameters['config_url']))
 
 
@@ -584,8 +594,8 @@ class Fcc:
             logger.info("matching done|time={0:.2f} seconds.".format(time.time() - tStart))
 
             if not self.parameters['exec']:
-                with open(self.parameters['myOutputFile'], 'w') as f:
-                    f.write("\n".join(self.processedCmdMD5Dict.values()))
+                with open(self.parameters['myOutputFile'], 'w') as fh:
+                    fh.write("\n".join(self.processedCmdMD5Dict.values()))
 
                 msg = "wrote {0} lines to file '{1}'.".format(len(self.processedCmdMD5Dict.keys()),
                                                                self.parameters['myOutputFile'])
@@ -600,6 +610,7 @@ class Fcc:
 
         self.pool.close()
         self.pool.join()
+        return True
 
 
 # MAIN
