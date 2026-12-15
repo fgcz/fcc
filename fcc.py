@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: latin1 -*-
 
 # $HeadURL: http://fgcz-svn.uzh.ch/repos/fgcz/stable/proteomics/fcc/fcc.py $
 # $Id: fcc.py 7518 2015-05-27 15:20:12Z cpanse $
@@ -85,12 +84,9 @@ __version__ = "https://github.com/fgcz/PyFGCZ"
 import os
 from urllib.request import urlopen
 import signal
-import platform
 import socket
 import subprocess
-import shlex
 import time
-import datetime
 import sys
 import re
 import xml.dom.minidom
@@ -103,8 +99,10 @@ import tempfile
 from types import FrameType
 from typing import Any, Dict, List, Optional, Tuple
 
-# a converter rule / file details record: attribute name -> value
+# a converter rule or a file details record: attribute name -> value
 Rule = Dict[str, str]
+
+PID_FILE_NAME = "fcc.pid"
 
 
 def create_logger(name: str = "fcc", address: Tuple[str, int] = ("130.60.193.21", 514)) -> logging.Logger:
@@ -116,281 +114,255 @@ def create_logger(name: str = "fcc", address: Tuple[str, int] = ("130.60.193.21"
     syslog_handler.setFormatter(formatter)
 
     logger = logging.getLogger(name)
-    logger.setLevel(20)
+    logger.setLevel(logging.INFO)
     logger.addHandler(syslog_handler)
 
     return logger
 
+
 logger = create_logger()
 
-class FgczCrawl(object):
-    def __init__(self, pattern: Optional[List[str]] = None, max_time_diff: Optional[int] = None,
+
+class FgczCrawler:
+    """
+    walks the file system level by level; each level has to match the
+    corresponding regular expression of the pattern list.
+    """
+
+    DEFAULT_PATTERNS = [r'/srv/www/htdocs/Data2San',
+                        r'p[0-9]{3,4}',
+                        r'Proteomics|Metabolomics',
+                        r'(FUSION|G2HD|GCT|ORBI|QEXACTIVE|QEXACTIVEHF|QTOF|QTRAP|T100|TOFTOF|TRIPLETOF|TSQ|VELOS)_[0-9]',
+                        r'[a-z]{3,18}_[0-9]{8}(_[-a-zA-Z0-9_]+){0,1}',
+                        r'[-a-zA-Z0-9_]+.(raw|RAW|wiff|wiff\.scan)$']
+
+    def __init__(self, patterns: Optional[List[str]] = None, max_time_diff: Optional[int] = None,
                  min_time_diff: int = 300) -> None:
-        """
-        """
-        self.para: Dict[str, int] = {}
+        self.patterns: List[str] = patterns if patterns is not None else self.DEFAULT_PATTERNS
+        self.regexes = [re.compile(pattern) for pattern in self.patterns]
 
-        self.pattern_list: List[str]
-        if pattern is not None:
-            self.pattern_list = pattern
-        else:
-            self.pattern_list = ['/srv/www/htdocs/Data2San',
-                                 'p[0-9]{3,4}',
-                                 'Proteomics|Metabolomics',
-                                 '(FUSION|G2HD|GCT|ORBI|QEXACTIVE|QEXACTIVEHF|QTOF|QTRAP|T100|TOFTOF|TRIPLETOF|TSQ|VELOS)_[0-9]',
-                                 '[a-z]{3,18}_[0-9]{8}(_[-a-zA-Z0-9_]+){0,1}',
-                                 '[-a-zA-Z0-9_]+.(raw|RAW|wiff|wiff\.scan)$']
+        self.min_time_diff = min_time_diff
+        self.max_time_diff = max_time_diff if max_time_diff is not None else 60 * 60 * 24 * 7 * 5  # five weeks
+        self.min_size = 100 * 1024  # 100K Bytes
 
-        self.regex_list = list(map(lambda p: re.compile(p), self.pattern_list))
-
-        self.para['min_time_diff'] = min_time_diff
-        if not max_time_diff is None:
-            self.para['max_time_diff'] = max_time_diff
-        else:
-            self.para['max_time_diff'] = 60 * 60 * 24 * 7 * 5  # five week
-        self.para['min_size'] = 100 * 1024  # 100K Bytes
-
-    def dfs_(self, path: str, idx: int) -> List[str]:
-        res: List[str] = list()
+    def _walk(self, path: str, depth: int) -> List[str]:
+        found: List[str] = []
 
         try:
-            file_list = os.listdir(path)
-        except:
-            print (path)
-            return res
+            entries = os.listdir(path)
+        except OSError:
+            print(path)
+            return found
 
-        for f in filter(self.regex_list[idx].match, file_list):
-            new_path = os.path.normpath("{0}/{1}".format(path, f))
-            if os.path.isdir(new_path) and idx < len(self.regex_list) - 1:
-                res.extend(self.dfs_(new_path, idx + 1))
-            elif os.path.exists(new_path):
-                res.append(new_path)
+        for entry in filter(self.regexes[depth].match, entries):
+            entry_path = os.path.normpath("{0}/{1}".format(path, entry))
+            if os.path.isdir(entry_path) and depth < len(self.regexes) - 1:
+                found.extend(self._walk(entry_path, depth + 1))
+            elif os.path.exists(entry_path):
+                found.append(entry_path)
 
-        
-	
-	#logger.info("min_time_diff={}".format(self.para['min_time_diff']))
-        res = list(filter(lambda f: os.path.isfile(f) or os.path.isdir(f), res))
+        found = [f for f in found if os.path.isfile(f) or os.path.isdir(f)]
         try:
-            res = list(filter(lambda f: time.time() - os.path.getctime(f) > self.para[
-                     'min_time_diff'] and time.time() - os.path.getctime(f) < self.para['max_time_diff'], res))
+            now = time.time()
+            found = [f for f in found
+                     if self.min_time_diff < now - os.path.getctime(f) < self.max_time_diff]
         except:
             print("DEBUG filter1: {}".format(sys.exc_info()[0]))
-            raise		
+            raise
 
         try:
-            res = list(filter(lambda f: os.path.getsize(f) >
-                     self.para['min_size'] or os.path.isdir(f), res))
+            found = [f for f in found if os.path.getsize(f) > self.min_size or os.path.isdir(f)]
         except:
             print("DEBUG filter2: {}".format(sys.exc_info()[0]))
-            raise		
+            raise
 
-        return res
+        return found
 
-    @property
-    def run(self) -> List[str]:
+    def crawl(self) -> List[str]:
         """
         traverse file system.
 
         :return: list of files
         """
-
-        tStart = time.time()
+        start_time = time.time()
         logger.info("crawling for files ...")
-        files = self.dfs_(os.path.normpath(self.pattern_list[0]), 1)
-        logger.info("crawling done|time={0:.2f} seconds|#files={nf}.".format(time.time() - tStart, nf=len(files)))
-        # logger.debug("found {0} files in {1}.".format(len(files), self.pattern_list[0]))
+        files = self._walk(os.path.normpath(self.patterns[0]), 1)
+        logger.info("crawling done|time={0:.2f} seconds|#files={nf}.".format(time.time() - start_time, nf=len(files)))
 
         return files
 
-def signal_handler(signal: int, frame: Optional[FrameType]) -> None:
-    pidfile = "{0}/fcc.pid".format(tempfile.gettempdir())
 
-    if os.path.isfile(pidfile):
+def signal_handler(signum: int, frame: Optional[FrameType]) -> None:
+    pid_file = "{0}/{1}".format(tempfile.gettempdir(), PID_FILE_NAME)
+
+    if os.path.isfile(pid_file):
         try:
-            os.remove(pidfile)
-            logger.info("removed pid file '{}'.".format(pidfile))
-        except:
+            os.remove(pid_file)
+            logger.info("removed pid file '{}'.".format(pid_file))
+        except OSError:
             pass
 
-    logger.error("sys exit 1; signal={0}; frame={1}".format(signal, frame))
+    logger.error("sys exit 1; signal={0}; frame={1}".format(signum, frame))
     sys.exit(1)
 
 
-def myExecWorker0(cmdLine: str) -> List[str]:
+def execute_command(command: str) -> List[str]:
+    """
+    runs a converter command line in a shell; executed by the worker pool.
+    """
     signal.signal(signal.SIGINT, signal_handler)
-    myPid = "-1"
-    rcode = -1
-    tStart = tStop = time.time()
+    pid = "-1"
+    start_time = stop_time = time.time()
     try:
-        logger.info("exec|cmd='" + str(cmdLine) + "'")
-        tStart = time.time()
-        p = subprocess.Popen(cmdLine, shell=True)
-        myPid = str(p.pid)
-        rcode = p.wait()
-        tStop = time.time()
-        p.terminate()
+        logger.info("exec|cmd='" + command + "'")
+        start_time = time.time()
+        process = subprocess.Popen(command, shell=True)
+        pid = str(process.pid)
+        process.wait()
+        stop_time = time.time()
+        process.terminate()
     except OSError as e:
-        logger.warning("exception|pid=" + str(myPid) + "|OSError=" + str(e))
+        logger.warning("exception|pid=" + pid + "|OSError=" + str(e))
     logger.info(
-        "completed|pid=" + str( myPid) + "|time=" + str( tStop - tStart) + "|cmd='" + str( cmdLine) + "'")
-    return [cmdLine]
+        "completed|pid=" + pid + "|time=" + str(stop_time - start_time) + "|cmd='" + command + "'")
+    return [command]
 
 
-def walkOnError(e: OSError) -> None:
-    logger.error(e)
-    print(e)
+def on_walk_error(error: OSError) -> None:
+    logger.error(error)
+    print(error)
     sys.exit(1)
 
 
-
-def parseConfig(xml: xml.dom.minidom.Document) -> List[Rule]:
+def parse_config(config_doc: xml.dom.minidom.Document) -> List[Rule]:
     """
     parse the XML config data.
+
+    note: the keys of the returned rules are the XML attribute names.
     """
-
     logger.info("parsing xml")
-    converterDict: Dict[str, Rule] = dict()
-    rulesList: List[Rule] = list()
+    converters: Dict[str, Rule] = {}
+    rules: List[Rule] = []
 
-    for i in xml.getElementsByTagName("converter"):
-        converter: Rule = dict()
+    for element in config_doc.getElementsByTagName("converter"):
+        converter: Rule = {}
         try:
             # hard constraints
-            for a in ("converterID", "converterDir", "converterCmd", "toFileExt"):
-                converter[a] = i.attributes[a].value
+            for attribute in ("converterID", "converterDir", "converterCmd", "toFileExt"):
+                converter[attribute] = element.attributes[attribute].value
 
             # soft constraints
-            for a in ("converterOptions", "fromFileExt", "hostname"):
+            for attribute in ("converterOptions", "fromFileExt", "hostname"):
                 try:
-                    converter[a] = i.attributes[a].value
-                except:
-                    if a == "fromFileExt":
-                        converter[a] = ".RAW"
-                    else:
-                        converter[a] = ""
-            converterDict[converter["converterID"]] = converter
+                    converter[attribute] = element.attributes[attribute].value
+                except KeyError:
+                    converter[attribute] = ".RAW" if attribute == "fromFileExt" else ""
+            converters[converter["converterID"]] = converter
         except:
-            logger.debug("skipping one converter config tag {0} ...".format(i))
+            logger.debug("skipping one converter config tag {0} ...".format(element))
             continue
 
-    for i in xml.getElementsByTagName("rule"):
-        rule: Rule = dict()
+    for element in config_doc.getElementsByTagName("rule"):
+        rule: Rule = {}
         try:
-            converter = converterDict[i.attributes['converterID'].value]
-            for a in ("converterDir", "converterCmd", "converterOptions", "toFileExt", "fromFileExt", "hostname"):
-                rule[a] = converter[a]
+            converter = converters[element.attributes['converterID'].value]
+            for attribute in ("converterDir", "converterCmd", "converterOptions", "toFileExt", "fromFileExt", "hostname"):
+                rule[attribute] = converter[attribute]
 
             # hard constraints
-            for a in ("project", "omics", "instrument", "user", "beginDate", "endDate", "keyword"):
-                rule[a] = i.attributes[a].value
+            for attribute in ("project", "omics", "instrument", "user", "beginDate", "endDate", "keyword"):
+                rule[attribute] = element.attributes[attribute].value
 
-            rulesList.append(rule)
+            rules.append(rule)
         except:
-            logger.debug("skipping rule config tag {0} ...".format(i))
+            logger.debug("skipping rule config tag {0} ...".format(element))
             continue
 
-    return rulesList
+    return rules
 
 
-def getDetailsFromFilePath(filePath: str) -> Rule:
+FILE_PATH_REGEX = re.compile(
+    r".*(p[0-9]+)[\\/](Metabolomics|Proteomics)[\\/]([A-Z0-9]+_[0-9]+)[\\/]([a-z]+)_(20[0-9][0-9][01][0-9][0123][0-9])[-0-9a-zA-Z_\/\.\\]*(\.[a-zA-Z0-9]+)$")
+
+
+def get_file_details(file_path: str) -> Rule:
     """
-    The methode assumes standard FGCZ naming convention, meaning the project, instrument, user, date
+    The method assumes standard FGCZ naming convention, meaning the project, instrument, user, date
     information are included in the path.
 
     example:
     /p195/Proteomics/LTQ_1/ebrunner_20081028_description/meta_info_for_exp.RAW
+
+    :return: an empty dict if the path does not follow the convention.
     """
-    regex = re.compile(
-        ".*(p[0-9]+)[\\\\/](Metabolomics|Proteomics)[\\\\/]([A-Z0-9]+_[0-9]+)[\\\\/]([a-z]+)_(20[0-9][0-9][01][0-9][0123][0-9])[-0-9a-zA-Z_\/\.\\\]*(\.[a-zA-Z0-9]+)$")
-    fileDetails: Rule = dict()
+    details: Rule = {}
 
-    result = regex.match(filePath)
+    match = FILE_PATH_REGEX.match(file_path)
 
-    if result:
-        fileDetails["project"] = result.group(1)
-        fileDetails["omics"] = result.group(2)
-        fileDetails["instrument"] = result.group(3)
-        fileDetails["user"] = result.group(4)
-        fileDetails["date"] = result.group(5)
-        fileDetails["extension"] = result.group(6)
-        fileDetails["filePath"] = filePath
-    return fileDetails
+    if match:
+        details["project"] = match.group(1)
+        details["omics"] = match.group(2)
+        details["instrument"] = match.group(3)
+        details["user"] = match.group(4)
+        details["date"] = match.group(5)
+        details["extension"] = match.group(6)
+        details["file_path"] = file_path
+    return details
 
 
-def matchFileToRules(fileDetails: Rule, rulesList: List[Rule], myHostname: Optional[str] = None) -> List[Rule]:
+def match_file_to_rules(file_details: Rule, rules: List[Rule], hostname: Optional[str] = None) -> List[Rule]:
     """
     returns rules that are matched to instrument RAW-files.
     NOTE: date cmp function assumes YYYYMMDD!
-    TODO: check if there are *EMPTY* elements in the returned list.
     """
-    matchedRules: List[Rule] = list()
-    if myHostname is None:
-        myHostname = str(socket.gethostbyaddr(socket.gethostname())[0].split('.')[0])
+    matched_rules: List[Rule] = []
+    if hostname is None:
+        hostname = socket.gethostbyaddr(socket.gethostname())[0].split('.')[0]
     try:
-        filename = fileDetails["filePath"]
+        file_path = file_details["file_path"]
 
-        if (os.path.isfile(filename) and os.path.getsize(filename) == 0):
-            logger.debug("skipping" + filename + "because of file size is 0.")
-            return matchedRules
+        if os.path.isfile(file_path) and os.path.getsize(file_path) == 0:
+            logger.debug("skipping" + file_path + "because of file size is 0.")
+            return matched_rules
 
-        timediff = time.time() - os.path.getctime(filename)
+        age = time.time() - os.path.getctime(file_path)
 
         # TODO(cp): should be a variable
-        if timediff < 300:
+        if age < 300:
             logger.warning(
-                "skipping " + str(
-                    filename) + " because of mtime difference=" + str(
-                        timediff) + "[sec].")
-            return matchedRules
+                "skipping " + file_path + " because of mtime difference=" + str(age) + "[sec].")
+            return matched_rules
     except:
-        return matchedRules
+        return matched_rules
 
-    for rule in rulesList:
+    for rule in rules:
         try:
-            regex = re.compile(".*{0}.*".format(rule["keyword"]))
-            regex2 = re.compile(".*{0}.*".format(rule["converterDir"]))
+            keyword_regex = re.compile(".*{0}.*".format(rule["keyword"]))
+            converter_dir_regex = re.compile(".*{0}.*".format(rule["converterDir"]))
 
-  
+            if (((file_details["project"] == rule["project"]) or ('' == rule["project"])) and
+                (file_details["omics"] == rule["omics"]) and
+                ((file_details["instrument"] == rule["instrument"]) or ('' == rule["instrument"])) and
+                ((file_details["user"] == rule["user"]) or ('' == rule["user"])) and
+                (file_details["date"] >= rule["beginDate"]) and
+                (file_details["date"] <= rule["endDate"]) and
+                (file_details["extension"] == rule["fromFileExt"]) and
+                bool(keyword_regex.match(file_path)) and
+                    bool(re.search(hostname, rule["hostname"]))):
 
-            if (((fileDetails["project"] == rule["project"]) or ('' == rule["project"])) and
-                (fileDetails["omics"] == rule["omics"]) and
-                ((fileDetails["instrument"] == rule["instrument"]) or ('' == rule["instrument"])) and
-                ((fileDetails["user"] == rule["user"]) or ('' == rule["user"])) and
-                (fileDetails["date"] >= rule["beginDate"]) and
-                (fileDetails["date"] <= rule["endDate"]) and
-                (fileDetails["extension"] == rule["fromFileExt"]) and
-                bool(regex.match(fileDetails["filePath"])) and
-                    bool(re.search(myHostname, rule["hostname"]))):
-
-                if (bool(regex2.match(fileDetails["filePath"]))):
-                    logger.debug("skipping '" + filename + "' because of recursion warning." + str(
-                        rule["converterDir"]) + " is already in the path.")
+                if converter_dir_regex.match(file_path):
+                    logger.debug("skipping '" + file_path + "' because of recursion warning." +
+                                 rule["converterDir"] + " is already in the path.")
                     continue
 
-
-                """
-                print filename, timediff, \
-  (fileDetails["project"] == rule["project"] or ('' == rule["project"])), \
-  fileDetails["omics"] == rule["omics"], \
-  ((fileDetails["instrument"] == rule["instrument"]) or ('' == rule["instrument"])), \
-  ((fileDetails["user"] == rule["user"]) or ('' == rule["user"])), \
-  (fileDetails["date"] >= rule["beginDate"]), \
-  (fileDetails["date"] <= rule["endDate"]), \
-  (fileDetails["extension"] == rule["fromFileExt"]), \
-  (bool(regex.match(fileDetails["filePath"])) and bool((re.search(myHostname, rule["hostname"])))), \
-  bool(re.search(myHostname, rule["hostname"])), \
-  bool(regex2.match(fileDetails["filePath"]))
-                """
-         
-                matchedRules.append(rule)
+                matched_rules.append(rule)
         except:
             pass
-    return matchedRules
+    return matched_rules
 
 
-def createSystemBatch(fromFileName: str, toFileName: str, converter: Rule) -> str:
-    return "{0} {1} {2} {3}".format(converter["converterCmd"],
-                                    converter["converterOptions"], fromFileName, toFileName)
+def build_command(input_file: str, output_file: str, rule: Rule) -> str:
+    return "{0} {1} {2} {3}".format(rule["converterCmd"], rule["converterOptions"], input_file, output_file)
 
 
 def usage() -> None:
@@ -399,221 +371,175 @@ def usage() -> None:
 
 class Fcc:
     """
+    the fgcz converter control: crawls the file system, matches the files
+    against the configured rules, and runs (or writes out) the converter commands.
     """
-    parameters: Dict[str, Any] = {'config_url': "http://fgcz-ms.uzh.ch/config/fcc_config.xml",
-                 'crawl_pattern': ['/srv/www/htdocs/Data2San/',
-                        'p[0-9]{2,4}', 'Metabolomics',
-                        '(GCT)_[0-9]',
-                        '[a-z]{3,18}_[0-9]{8}(_[-a-zA-Z0-9_]{0,100}){0,1}',
-                        '[-a-zA-Z0-9_]+.(raw|RAW|wiff|wiff\.scan)'],
-                 'nCPU': None,
-                 'max_time_diff': 60 * 60 * 24 * 7 * 4,
-                 'sleepDuration': 600,
-                 'min_time_diff': 300,
-                 'loop': False,
-                 'exec': False}
 
-    myProcessId = os.getpid()
-    myHostname = "{0}".format(socket.gethostbyaddr(socket.gethostname())[0].split('.')[0])
-
-    signal.signal(signal.SIGINT, signal_handler)
-    myRootDir: Optional[str] = None
-    myOutputFile: Optional[str] = None
-    myPattern = ".*"
-    matchingRules: List[Rule] = list()
-    converterOutputs: List[str] = list()
-    rulesList: List[Rule] = list()
-    pool: multiprocessing.pool.Pool
-
-    # to save MD5 of all considered commandline
-    processedCmdMD5Dict: Dict[str, str] = dict()
-
+    # old parameter names (still used by fcc_run_*.py) -> current names
+    LEGACY_PARAMETER_NAMES = {'myOutputFile': 'output_file',
+                              'myPattern': 'pattern',
+                              'sleepDuration': 'sleep_duration',
+                              'nCPU': 'ncpu'}
 
     def __init__(self) -> None:
         logger.info("fcc started ...")
-        self.processedCmdMD5Dict = dict()
-        print ("using syslog as log.")
+        signal.signal(signal.SIGINT, signal_handler)
 
-    def set_para(self, key: str, value: Any) -> None:
-        """ class parameter setting """
-        self.parameters[key] = value
-        #if key is 'pattern':
-        #    self.regex = re.compile(self.parameters['pattern'])
+        self.parameters: Dict[str, Any] = {
+            'config_url': "http://fgcz-ms.uzh.ch/config/fcc_config.xml",
+            'crawl_pattern': [r'/srv/www/htdocs/Data2San/',
+                              r'p[0-9]{2,4}', r'Metabolomics',
+                              r'(GCT)_[0-9]',
+                              r'[a-z]{3,18}_[0-9]{8}(_[-a-zA-Z0-9_]{0,100}){0,1}',
+                              r'[-a-zA-Z0-9_]+.(raw|RAW|wiff|wiff\.scan)'],
+            'ncpu': None,
+            'max_time_diff': 60 * 60 * 24 * 7 * 4,
+            'sleep_duration': 600,
+            'min_time_diff': 300,
+            'output_file': None,
+            'pattern': ".*",
+            'loop': False,
+            'exec': False}
 
+        self.hostname = socket.gethostbyaddr(socket.gethostname())[0].split('.')[0]
+        self.rules: List[Rule] = []
+        self.pool: multiprocessing.pool.Pool
+
+        # MD5 of the command line -> command line, of all considered commands
+        self.processed_commands: Dict[str, str] = {}
+        print("using syslog as log.")
+
+    def set_parameter(self, key: str, value: Any) -> None:
+        """ class parameter setting; accepts the legacy parameter names, too. """
+        self.parameters[self.LEGACY_PARAMETER_NAMES.get(key, key)] = value
+
+    # kept for backward compatibility with fcc_run_*.py
+    set_para = set_parameter
 
     def read_config(self, url: str = '') -> Optional[List[Rule]]:
         """
         reads the xml config file in each iteration to
         manage updated rules of the fcc_config.xml file.
         """
-
         try:
             logger.info("trying to open '{0}' ... ".format(url))
-
-		
             config_xml = urlopen(url).read()
-            fccConfigXml = xml.dom.minidom.parseString(config_xml)
-
+            config_doc = xml.dom.minidom.parseString(config_xml)
             logger.info("read {0} ... ".format(url))
-
         except:
             logger.error("The XML config file is missing or malformed. Error: ")
             logger.error(sys.exc_info()[1])
-            print ("Unexpected error:", sys.exc_info()[1])
+            print("Unexpected error:", sys.exc_info()[1])
             sys.exit(1)
 
         # TODO(cp): use lxml
         try:
-            return(parseConfig(fccConfigXml))
+            return parse_config(config_doc)
         except:
             logger.error("could not parse xml configuration")
             return None
 
-    def process(self, file: str) -> None:
+    def process(self, file_path: str) -> None:
         """
         computes a match and executes cmd (add to spool dir)
-        
-        :return:
         """
-        # countDict is used for some kind of rule check. TODO(cp):??
-        countDict: Dict[str, int] = dict()
+        file_path = os.path.normpath(file_path)
+        file_dir = os.path.dirname(file_path)
+        file_details = get_file_details(file_path)
 
-        file = os.path.normpath(file)
-       
-        # logger.info("found: {0}".format(file))
-        fileDir = os.path.dirname(file)
-        fileDetails = getDetailsFromFilePath(file)
+        matching_rules = match_file_to_rules(file_details, self.rules, hostname=self.hostname)
 
-        # print self.myHostname, fileDetails
-         
-        matchingRules = matchFileToRules(fileDetails, self.rulesList, myHostname=self.myHostname)
-
-        #print matchingRules
-
-        if len(matchingRules) > 0:
+        if matching_rules:
             logger.debug(
-                "found {0} rules matching rule(s) for file '{1}'.".format(len(matchingRules), file))
+                "found {0} rules matching rule(s) for file '{1}'.".format(len(matching_rules), file_path))
 
-        for mrule in matchingRules:
-            if mrule is not None:
-                converterDir = os.path.normpath(
-                    "{0}/{1}".format(fileDir, mrule["converterDir"]))
+        for rule in matching_rules:
+            output_dir = os.path.normpath("{0}/{1}".format(file_dir, rule["converterDir"]))
 
-                """
-                create the directory in the python way,
-                """
-                if not os.path.exists(converterDir) and self.parameters['exec']:
-                    try:
-                        os.mkdir(converterDir)
-                    except:
-                        logger.error(
-                            "mkdir {0} failed.".format(converterDir))
-                        sys.exit(1)
+            # create the directory in the python way
+            if not os.path.exists(output_dir) and self.parameters['exec']:
+                try:
+                    os.mkdir(output_dir)
+                except OSError:
+                    logger.error("mkdir {0} failed.".format(output_dir))
+                    sys.exit(1)
 
-                toFileName = os.path.normpath(
-                    "{0}/{1}{2}".format(converterDir,
-                                        os.path.splitext(
-                                        os.path.basename(file))[0],
-                                        mrule["toFileExt"]))
+            output_file = os.path.normpath(
+                "{0}/{1}{2}".format(output_dir,
+                                    os.path.splitext(os.path.basename(file_path))[0],
+                                    rule["toFileExt"]))
 
-                # print "DEBUG", toFileName
-                if not os.path.exists(toFileName):
-                    if mrule["project"] in countDict:
-                        countDict[mrule["project"]] = countDict[
-                            mrule["project"]] + 1
-                    else:
-                        countDict[mrule["project"]] = 1
+            if os.path.exists(output_file):
+                continue
 
-                    candCmdLine = createSystemBatch(
-                        file, toFileName, mrule)
+            command = build_command(file_path, output_file, rule)
+            command_md5 = hashlib.md5(command.encode("utf-8")).hexdigest()
 
-                    checksum = hashlib.md5()
-                    checksum.update(candCmdLine.encode("utf-8"))
-                    candCmdLineMD5 = checksum.hexdigest()
-
-                    if not candCmdLineMD5 in self.processedCmdMD5Dict:
-                        self.processedCmdMD5Dict[candCmdLineMD5] = candCmdLine
-                        if self.parameters['exec']:
-                            self.pool.map_async(myExecWorker0, [ candCmdLine ],
-                                callback=lambda i: logger.info("callback {0}".format(i)))
-                            logger.info("added|cmd='{}' to pool".format(candCmdLine))
-
+            if command_md5 not in self.processed_commands:
+                self.processed_commands[command_md5] = command
+                if self.parameters['exec']:
+                    self.pool.map_async(execute_command, [command],
+                                        callback=lambda result: logger.info("callback {0}".format(result)))
+                    logger.info("added|cmd='{}' to pool".format(command))
 
     def run(self) -> bool:
         """
-
-        :return:
+        crawl, match, and execute; repeats if the 'loop' parameter is set.
         """
-        crawler = FgczCrawl(pattern=self.parameters['crawl_pattern'], max_time_diff=self.parameters['max_time_diff'], min_time_diff=self.parameters['min_time_diff'])
+        crawler = FgczCrawler(patterns=self.parameters['crawl_pattern'],
+                              max_time_diff=self.parameters['max_time_diff'],
+                              min_time_diff=self.parameters['min_time_diff'])
 
         if not os.path.exists(os.path.normpath(self.parameters['crawl_pattern'][0])):
             logger.error("{0} does not exsist.".format(self.parameters['crawl_pattern'][0]))
             sys.exit(1)
 
-        if not 'myOutputFile' in self.parameters:
-            timegmt = time.gmtime(time.time())
-            fmt = '__%Y%m%d-%H%M%S-runme.bat'
-            self.parameters['myOutputFile'] = time.strftime(fmt, timegmt)
+        if self.parameters['output_file'] is None:
+            self.parameters['output_file'] = time.strftime('__%Y%m%d-%H%M%S-runme.bat', time.gmtime())
 
-        """
-        This is the part where the compute pool is created to utilize the compute box.
-        Note that the executed jobs might run on more than one thread/cpu.
-        Simon 20140227 changed nCPUs
-        """
+        # This is the part where the compute pool is created to utilize the compute box.
+        # Note that the executed jobs might run on more than one thread/cpu.
         try:
-            if self.parameters['exec'] and self.parameters['nCPU'] is None:
-                self.parameters['nCPU'] = multiprocessing.cpu_count() - 1
-
+            if self.parameters['exec'] and self.parameters['ncpu'] is None:
+                self.parameters['ncpu'] = multiprocessing.cpu_count() - 1
 
             self.pool = multiprocessing.Pool(processes=self.parameters['ncpu'])
             logger.info("created pool having {0} processes.".format(self.parameters['ncpu']))
-
         except:
             logger.error("could not create pool.")
             sys.exit(1)
 
         while True:
-            logger.info("number of pending jobs in queue is {}.".format(len(self.pool._cache.keys())))  # type: ignore[attr-defined]
-            self.rulesList = self.read_config(self.parameters['config_url']) or []
-            logger.debug("found {0} rules in {1}".format(len(self.rulesList), self.parameters['config_url']))
-
-
+            logger.info("number of pending jobs in queue is {}.".format(
+                len(self.pool._cache.keys())))  # type: ignore[attr-defined]
+            self.rules = self.read_config(self.parameters['config_url']) or []
+            logger.debug("found {0} rules in {1}".format(len(self.rules), self.parameters['config_url']))
 
             logger.info("computing rule versus file matching ...")
-            tStart = time.time()
+            start_time = time.time()
 
-            """TODO(cp):
-            regex = re.compile(myPattern)
-            FILES = list(filter(lambda p: regex.match(p), FILES))
-            """
+            # TODO(cp): filter files by self.parameters['pattern']
+            for file_path in crawler.crawl():
+                self.process(file_path)
 
-            #map(lambda x: self.process(x), ffff)
-            for f in crawler.run:
-                self.process(f)
-
-            logger.info("matching done|time={0:.2f} seconds.".format(time.time() - tStart))
+            logger.info("matching done|time={0:.2f} seconds.".format(time.time() - start_time))
 
             if not self.parameters['exec']:
-                with open(self.parameters['myOutputFile'], 'w') as fh:
-                    fh.write("\n".join(self.processedCmdMD5Dict.values()))
+                with open(self.parameters['output_file'], 'w') as output:
+                    output.write("\n".join(self.processed_commands.values()))
 
-                msg = "wrote {0} lines to file '{1}'.".format(len(self.processedCmdMD5Dict.keys()),
-                                                               self.parameters['myOutputFile'])
+                msg = "wrote {0} lines to file '{1}'.".format(len(self.processed_commands),
+                                                               self.parameters['output_file'])
                 print(msg)
                 logger.info(msg)
 
             if not self.parameters['loop']:
-                return(True)
+                return True
 
-            logger.info("sleeping||for {0} seconds ...".format(self.parameters['sleepDuration']))
-            time.sleep(self.parameters['sleepDuration'])
-
-        self.pool.close()
-        self.pool.join()
-        return True
+            logger.info("sleeping||for {0} seconds ...".format(self.parameters['sleep_duration']))
+            time.sleep(self.parameters['sleep_duration'])
 
 
-# MAIN
 if __name__ == "__main__":
     try:
         import yaml
@@ -621,5 +547,3 @@ if __name__ == "__main__":
         print(yaml.dump(fcc.read_config(url='http://fgcz-data.uzh.ch/config/fcc_config.xml')))
     except:
         print("yaml does not seems to run. exit")
-        pass
-    
