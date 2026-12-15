@@ -6,7 +6,7 @@
 # $Author: cpanse $
 
 
-# Copyright 2008-2015
+# Copyright 2008-2026
 # Christian Panse <cp@fgcz.ethz.ch>
 # Simon Barkow-Oesterreicher 
 # Witold Eric Wolski <wew@fgcz.ethz.ch>
@@ -24,18 +24,29 @@
 #
 
 """
+fgcz converter control (fcc): convert instrument files according to XML configured rules.
+
 NAME
     (f)gcz (c)onverter (c)ontrol
 
 SYNOPSIS
     on Microsoft OS
+        python fcc_run_windows.py [--output FILE] [--exec] [--loop] [--ncpu N]
 
     on UNIX
+        fcc_run_linux.py [--output FILE] [--exec] [--loop] [--ncpu N]
 
     arguments:
     --output writes a batch file to run later manually
     --exec automatically triggers the execution of the generated converter commands
     --loop the FCC automatically restarts after it has finished one crawling round
+    --ncpu number of worker processes used by --exec
+
+    as a module:
+        import fcc
+        converter_control = fcc.Fcc()
+        converter_control.set_parameter('output_file', 'runme.bat')
+        converter_control.run()
 
 
 DESCRIPTION
@@ -52,8 +63,11 @@ DESCRIPTION
 AUTHOR
     Simon Barkow-Oesterreicher and Christian Panse <cp@fgcz.ethz.ch>
 
-SEE ALSO
-    doi:10.1186/1751-0473-8-3
+REFERENCE
+    Barkow-Oesterreicher S, Türker C, Panse C.
+    FCC - An automated rule-based processing tool for life science data.
+    Source Code for Biology and Medicine. 2013;8(1):3.
+    https://doi.org/10.1186/1751-0473-8-3 (PMID: 23311610)
 
 HISTORY
     2008-10-28 2008 (SB)
@@ -78,6 +92,7 @@ HISTORY
     2012-12-04 handles dirs as files, e.g. conversion of waters.com instruments raw folders (SB,CP)
     2015-07-07 on github.com
     2019-08-23 python3 / file time / report pending jobs in queue 
+    2026-12-15 refactor using Claude Opus 5.5
 """
 __version__ = "https://github.com/fgcz/PyFGCZ"
 
@@ -99,15 +114,21 @@ import tempfile
 from types import FrameType
 from typing import Any, Dict, List, Optional, Tuple
 
-# a converter rule or a file details record: attribute name -> value
+#: A converter rule (see :func:`parse_config`) or the details of a file
+#: (see :func:`get_file_details`): attribute name -> value.
 Rule = Dict[str, str]
 
+#: Name of the pid file in :func:`tempfile.gettempdir`, which marks a running fcc.
 PID_FILE_NAME = "fcc.pid"
 
 
 def create_logger(name: str = "fcc", address: Tuple[str, int] = ("130.60.193.21", 514)) -> logging.Logger:
     """
-    create a logger object
+    Create a logger that sends its records to a syslog server.
+
+    :param name: name of the logger.
+    :param address: ``(host, port)`` of the syslog server (UDP).
+    :return: the configured logger.
     """
     syslog_handler = logging.handlers.SysLogHandler(address=address)
     formatter = logging.Formatter('%(name)s %(message)s')
@@ -120,14 +141,35 @@ def create_logger(name: str = "fcc", address: Tuple[str, int] = ("130.60.193.21"
     return logger
 
 
+#: The module logger; all messages go to syslog.
 logger = create_logger()
 
 
 class FgczCrawler:
     """
-    walks the file system level by level; each level has to match the
-    corresponding regular expression of the pattern list.
+    Find instrument files by walking the FGCZ directory tree.
+
+    The tree is walked level by level: ``patterns[0]`` is the root directory,
+    and an entry on level *i* below the root is only considered if its name
+    matches the regular expression ``patterns[i]``. Of the entries found,
+    only those are returned whose ctime is more than ``min_time_diff`` and
+    less than ``max_time_diff`` seconds ago, and which are files bigger than
+    ``min_size`` bytes or directories (e.g. Waters ``.raw`` or Bruker ``.d``
+    folders).
+
+    Example::
+
+        crawler = FgczCrawler(patterns=['/srv/www/htdocs/Data2San',
+                                        r'p[0-9]{3,4}',
+                                        r'Proteomics|Metabolomics',
+                                        r'LUMOS_[0-9]',
+                                        r'[a-z]{3,18}_[0-9]{8}(_[-a-zA-Z0-9_]+){0,1}',
+                                        r'[-a-zA-Z0-9_]+.(raw|RAW)$'])
+        files = crawler.crawl()
     """
+
+    #: Root directory and one regular expression per directory level,
+    #: used if no patterns are given.
 
     DEFAULT_PATTERNS = [r'/srv/www/htdocs/Data2San',
                         r'p[0-9]{3,4}',
@@ -138,6 +180,13 @@ class FgczCrawler:
 
     def __init__(self, patterns: Optional[List[str]] = None, max_time_diff: Optional[int] = None,
                  min_time_diff: int = 300) -> None:
+        """
+        :param patterns: root directory followed by one regular expression per
+            directory level; defaults to :attr:`DEFAULT_PATTERNS`.
+        :param max_time_diff: maximal age of a file in seconds; defaults to five weeks.
+        :param min_time_diff: minimal age of a file in seconds; younger files
+            might still be written by the instrument.
+        """
         self.patterns: List[str] = patterns if patterns is not None else self.DEFAULT_PATTERNS
         self.regexes = [re.compile(pattern) for pattern in self.patterns]
 
@@ -146,6 +195,13 @@ class FgczCrawler:
         self.min_size = 100 * 1024  # 100K Bytes
 
     def _walk(self, path: str, depth: int) -> List[str]:
+        """
+        Recursively collect the entries below ``path``.
+
+        :param path: directory to list; if it cannot be listed, it is skipped.
+        :param depth: index of the pattern the entries of ``path`` have to match.
+        :return: the entries that pass the name, age and size filters.
+        """
         found: List[str] = []
 
         try:
@@ -180,9 +236,9 @@ class FgczCrawler:
 
     def crawl(self) -> List[str]:
         """
-        traverse file system.
+        Walk the whole tree, starting at ``patterns[0]``.
 
-        :return: list of files
+        :return: paths of the files and directories found.
         """
         start_time = time.time()
         logger.info("crawling for files ...")
@@ -193,6 +249,13 @@ class FgczCrawler:
 
 
 def signal_handler(signum: int, frame: Optional[FrameType]) -> None:
+    """
+    Remove the pid file and exit; installed as SIGINT handler.
+
+    :param signum: number of the received signal.
+    :param frame: current stack frame.
+    :raises SystemExit: always, with exit code 1.
+    """
     pid_file = "{0}/{1}".format(tempfile.gettempdir(), PID_FILE_NAME)
 
     if os.path.isfile(pid_file):
@@ -208,7 +271,13 @@ def signal_handler(signum: int, frame: Optional[FrameType]) -> None:
 
 def execute_command(command: str) -> List[str]:
     """
-    runs a converter command line in a shell; executed by the worker pool.
+    Run a converter command line in a shell and wait until it is done.
+
+    Executed by the worker processes of :attr:`Fcc.pool`; start, end and
+    runtime are logged.
+
+    :param command: shell command line, see :func:`build_command`.
+    :return: ``[command]``, passed to the ``map_async`` callback.
     """
     signal.signal(signal.SIGINT, signal_handler)
     pid = "-1"
@@ -229,6 +298,13 @@ def execute_command(command: str) -> List[str]:
 
 
 def on_walk_error(error: OSError) -> None:
+    """
+    Log ``error`` and exit; meant as ``onerror`` callback of :func:`os.walk`
+    (currently not used).
+
+    :param error: the error raised while walking.
+    :raises SystemExit: always, with exit code 1.
+    """
     logger.error(error)
     print(error)
     sys.exit(1)
@@ -236,9 +312,26 @@ def on_walk_error(error: OSError) -> None:
 
 def parse_config(config_doc: xml.dom.minidom.Document) -> List[Rule]:
     """
-    parse the XML config data.
+    Parse the fcc XML configuration into a list of rules.
 
-    note: the keys of the returned rules are the XML attribute names.
+    A ``<converter>`` element defines how to convert: it requires
+    ``converterID``, ``converterDir``, ``converterCmd`` and ``toFileExt``;
+    ``converterOptions``, ``fromFileExt`` (default ``.RAW``) and ``hostname``
+    are optional. A ``<rule>`` element defines which files are converted by
+    which converter: it requires ``converterID``, ``project``, ``omics``,
+    ``instrument``, ``user``, ``beginDate``, ``endDate`` and ``keyword``.
+    Each rule is completed with the attributes of its converter. Incomplete
+    elements and rules of unknown converters are skipped.
+
+    Example::
+
+        <converter converterID="mgf" converterDir="mgf" converterCmd="conv.exe"
+                   toFileExt=".mgf" hostname="fgcz-s-021"/>
+        <rule converterID="mgf" project="p1000" omics="Proteomics" instrument=""
+              user="" beginDate="20200101" endDate="20301231" keyword=""/>
+
+    :param config_doc: the parsed XML configuration.
+    :return: the rules; their keys are the XML attribute names.
     """
     logger.info("parsing xml")
     converters: Dict[str, Rule] = {}
@@ -281,19 +374,26 @@ def parse_config(config_doc: xml.dom.minidom.Document) -> List[Rule]:
     return rules
 
 
+#: Extracts project, omics, instrument, user, date and extension from a file path,
+#: see :func:`get_file_details`.
 FILE_PATH_REGEX = re.compile(
     r".*(p[0-9]+)[\\/](Metabolomics|Proteomics)[\\/]([A-Z0-9]+_[0-9]+)[\\/]([a-z]+)_(20[0-9][0-9][01][0-9][0123][0-9])[-0-9a-zA-Z_\/\.\\]*(\.[a-zA-Z0-9]+)$")
 
 
 def get_file_details(file_path: str) -> Rule:
     """
-    The method assumes standard FGCZ naming convention, meaning the project, instrument, user, date
-    information are included in the path.
+    Extract project, omics, instrument, user and date from a file path.
 
-    example:
-    /p195/Proteomics/LTQ_1/ebrunner_20081028_description/meta_info_for_exp.RAW
+    The path has to follow the FGCZ naming convention, e.g.::
 
-    :return: an empty dict if the path does not follow the convention.
+        /p195/Proteomics/LTQ_1/ebrunner_20081028_description/meta_info_for_exp.RAW
+
+    gives ``project='p195'``, ``omics='Proteomics'``, ``instrument='LTQ_1'``,
+    ``user='ebrunner'``, ``date='20081028'`` and ``extension='.RAW'``.
+
+    :param file_path: path of an instrument file.
+    :return: the details plus ``file_path``, or an empty dict if the path does
+        not follow the naming convention.
     """
     details: Rule = {}
 
@@ -312,8 +412,25 @@ def get_file_details(file_path: str) -> Rule:
 
 def match_file_to_rules(file_details: Rule, rules: List[Rule], hostname: Optional[str] = None) -> List[Rule]:
     """
-    returns rules that are matched to instrument RAW-files.
-    NOTE: date cmp function assumes YYYYMMDD!
+    Return the rules that apply to a file.
+
+    A rule applies if
+
+    - ``project``, ``instrument`` and ``user`` are equal, or empty in the rule,
+    - ``omics`` and the file extension (``fromFileExt``) are equal,
+    - the date is within ``beginDate`` and ``endDate``; the dates are compared
+      as strings, so they have to be in YYYYMMDD format,
+    - the path matches ``keyword`` (regular expression),
+    - ``hostname`` is found (regular expression search) in the rule's hostname.
+
+    Rules whose ``converterDir`` is already part of the path are skipped, so
+    converted files are not converted again. Empty files and files younger
+    than 300 seconds match no rule.
+
+    :param file_details: details of the file, see :func:`get_file_details`.
+    :param rules: rules, see :func:`parse_config`.
+    :param hostname: short name of this host; defaults to the local hostname.
+    :return: the matching rules.
     """
     matched_rules: List[Rule] = []
     if hostname is None:
@@ -362,17 +479,63 @@ def match_file_to_rules(file_details: Rule, rules: List[Rule], hostname: Optiona
 
 
 def build_command(input_file: str, output_file: str, rule: Rule) -> str:
+    """
+    Build the converter command line
+    ``<converterCmd> <converterOptions> <input_file> <output_file>``.
+
+    :param input_file: path of the instrument file.
+    :param output_file: path of the converted file.
+    :param rule: matching rule, see :func:`match_file_to_rules`.
+    :return: the command line.
+    """
     return "{0} {1} {2} {3}".format(rule["converterCmd"], rule["converterOptions"], input_file, output_file)
 
 
 def usage() -> None:
+    """Print usage information (not implemented)."""
     pass
 
 
 class Fcc:
     """
-    the fgcz converter control: crawls the file system, matches the files
-    against the configured rules, and runs (or writes out) the converter commands.
+    The fgcz converter control.
+
+    Each round of :meth:`run` reads the rules from ``config_url``, crawls the
+    file system with :class:`FgczCrawler`, and matches each file against the
+    rules. For each match whose converted file does not exist yet, the
+    converter command is submitted to a worker pool (``exec`` mode) or
+    written to a batch file to run later manually.
+
+    Parameters, set with :meth:`set_parameter`:
+
+    ``config_url``
+        URL of the XML configuration, see :func:`parse_config`.
+    ``crawl_pattern``
+        root directory and one regular expression per directory level,
+        see :class:`FgczCrawler`.
+    ``min_time_diff``, ``max_time_diff``
+        minimal and maximal age of a file in seconds.
+    ``exec``
+        if True, run the converter commands; otherwise write them to
+        ``output_file``.
+    ``output_file``
+        batch file; defaults to ``__<YYYYmmdd-HHMMSS>-runme.bat``.
+    ``ncpu``
+        number of worker processes; defaults to the number of CPUs minus one
+        in ``exec`` mode.
+    ``loop``
+        if True, repeat every ``sleep_duration`` seconds.
+    ``sleep_duration``
+        seconds to wait between two rounds.
+    ``pattern``, ``hostname``
+        stored, but currently not used.
+
+    Example::
+
+        converter_control = Fcc()
+        converter_control.set_parameter('crawl_pattern', ['/srv/www/htdocs/Data2San', ...])
+        converter_control.set_parameter('output_file', 'runme.bat')
+        converter_control.run()
     """
 
     # old parameter names (still used by fcc_run_*.py) -> current names
@@ -382,6 +545,7 @@ class Fcc:
                               'nCPU': 'ncpu'}
 
     def __init__(self) -> None:
+        """Set the default parameters and install :func:`signal_handler` for SIGINT."""
         logger.info("fcc started ...")
         signal.signal(signal.SIGINT, signal_handler)
 
@@ -401,8 +565,11 @@ class Fcc:
             'loop': False,
             'exec': False}
 
+        #: short name of this host, used to select the rules.
         self.hostname = socket.gethostbyaddr(socket.gethostname())[0].split('.')[0]
+        #: rules of the current round.
         self.rules: List[Rule] = []
+        #: worker processes running the converter commands; created by :meth:`run`.
         self.pool: multiprocessing.pool.Pool
 
         # MD5 of the command line -> command line, of all considered commands
@@ -410,7 +577,12 @@ class Fcc:
         print("using syslog as log.")
 
     def set_parameter(self, key: str, value: Any) -> None:
-        """ class parameter setting; accepts the legacy parameter names, too. """
+        """
+        Set a parameter, see :class:`Fcc` for the available parameters.
+
+        :param key: parameter name; legacy names (e.g. ``myOutputFile``) are translated.
+        :param value: new value.
+        """
         self.parameters[self.LEGACY_PARAMETER_NAMES.get(key, key)] = value
 
     # kept for backward compatibility with fcc_run_*.py
@@ -418,8 +590,14 @@ class Fcc:
 
     def read_config(self, url: str = '') -> Optional[List[Rule]]:
         """
-        reads the xml config file in each iteration to
-        manage updated rules of the fcc_config.xml file.
+        Fetch and parse the XML configuration.
+
+        Called in each round, so changes of the configuration are applied
+        without a restart.
+
+        :param url: URL of the XML configuration.
+        :return: the rules, or None if they could not be parsed.
+        :raises SystemExit: if the URL cannot be read or the XML is malformed.
         """
         try:
             logger.info("trying to open '{0}' ... ".format(url))
@@ -441,7 +619,16 @@ class Fcc:
 
     def process(self, file_path: str) -> None:
         """
-        computes a match and executes cmd (add to spool dir)
+        Match a file against the rules and handle its converter commands.
+
+        For each matching rule whose converted file does not exist yet, the
+        command line is built; each command line is handled only once (by its
+        MD5). In ``exec`` mode, the output directory is created and the command
+        is submitted to the worker pool; otherwise it is only recorded in
+        :attr:`processed_commands`, which :meth:`run` writes to the batch file.
+
+        :param file_path: path of an instrument file.
+        :raises SystemExit: if the output directory cannot be created.
         """
         file_path = os.path.normpath(file_path)
         file_dir = os.path.dirname(file_path)
@@ -484,7 +671,12 @@ class Fcc:
 
     def run(self) -> bool:
         """
-        crawl, match, and execute; repeats if the 'loop' parameter is set.
+        Crawl, match and convert; repeat if the ``loop`` parameter is set.
+
+        :return: True after one round if ``loop`` is not set; otherwise it
+            does not return.
+        :raises SystemExit: if the crawl root does not exist or the worker
+            pool cannot be created.
         """
         crawler = FgczCrawler(patterns=self.parameters['crawl_pattern'],
                               max_time_diff=self.parameters['max_time_diff'],

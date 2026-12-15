@@ -43,6 +43,36 @@ and accepts the old parameter keys, so `fcc_run_linux.py` and
 `fromFileExt`, ...) are unchanged because they are the attribute names of
 `fcc_config.xml`. Log messages are unchanged.
 
+### Documentation
+
+- Every class, method and function in `fcc.py` has a docstring in
+  reStructuredText (Sphinx) style with `:param:`, `:return:` and
+  `:raises:`; module constants and `Fcc` attributes are documented with
+  `#:` comments.
+- The docstrings describe the XML configuration format (`parse_config`),
+  the rule matching criteria (`match_file_to_rules`), the FGCZ path naming
+  convention (`get_file_details`), the crawler filters (`FgczCrawler`) and
+  all `Fcc` parameters, with examples.
+- The module docstring has a one-line summary, and SYNOPSIS now shows how
+  to call `fcc_run_linux.py` and `fcc_run_windows.py` and how to use the
+  module from Python.
+- The module docstring cites the FCC paper:
+  Barkow-Oesterreicher S, Türker C, Panse C. FCC - An automated rule-based
+  processing tool for life science data. Source Code Biol Med. 2013;8(1):3.
+  <https://doi.org/10.1186/1751-0473-8-3>
+
+### README.md
+
+- Updated for Python 3 (the examples used Python 2.7) and the current
+  scripts (`fcc_run.py` does not exist).
+- Documents all arguments and their defaults, the FGCZ directory naming
+  convention, the file age and size filters, all `<converter>` and
+  `<rule>` attributes, how rules are matched and commands are built, the
+  `config_url` parameter, and how to use FCC from Python.
+- `--hostname` and `--pattern` are documented as currently not used.
+- Corrected reference with DOI link; fixed headings and typos; removed the
+  done TODO "write a pid file".
+
 ### Bug fixes
 
 - Creating the worker pool failed (exit with "could not create pool")
@@ -69,6 +99,8 @@ and accepts the old parameter keys, so `fcc_run_linux.py` and
 - Removed dead code: the unused `countDict`, unused class attributes
   (`myRootDir`, `myProcessId`, `matchingRules`, `converterOutputs`) and
   commented-out debug code.
+- Copyright updated to 2008-2026; HISTORY in the module docstring has an
+  entry for this refactoring.
 
 ### fcc_run_linux.py
 
@@ -96,3 +128,6 @@ Same command line options as before (`--output`, `--exec`, `--loop`,
 - `--hostname` is stored but not used; matching always uses the real
   hostname.
 - `--pattern` is stored but not applied to the crawled files.
+- `fcc_run_windows.py` was not updated: `--help`, `-h` and unknown options
+  crash with `NameError: usage`, and `--hostname` only sets an unused
+  local variable.
