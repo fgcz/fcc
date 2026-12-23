@@ -111,6 +111,7 @@ import logging
 import logging.handlers
 import hashlib
 import tempfile
+from collections import Counter
 from types import FrameType
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -491,6 +492,19 @@ def build_command(input_file: str, output_file: str, rule: Rule) -> str:
     return "{0} {1} {2} {3}".format(rule["converterCmd"], rule["converterOptions"], input_file, output_file)
 
 
+def describe_rule(rule: Rule) -> str:
+    """
+    Describe a rule in one line for the status, see :meth:`Fcc.print_status`.
+
+    :param rule: a rule, see :func:`parse_config`.
+    :return: converter, file extensions, date range and filters; empty filters are shown as ``*``.
+    """
+    filters = " ".join("{0}={1}".format(key, rule[key] or "*")
+                       for key in ("project", "omics", "instrument", "user", "keyword"))
+    return "{0} ({1} -> {2}) {3} dates={4}-{5}".format(rule["converterDir"], rule["fromFileExt"], rule["toFileExt"],
+                                                       filters, rule["beginDate"], rule["endDate"])
+
+
 def usage() -> None:
     """Print usage information (not implemented)."""
     pass
@@ -524,7 +538,8 @@ class Fcc:
         number of worker processes; defaults to the number of CPUs minus one
         in ``exec`` mode.
     ``loop``
-        if True, repeat every ``sleep_duration`` seconds.
+        if True, repeat every ``sleep_duration`` seconds and print a status
+        after each round, see :meth:`print_status`.
     ``sleep_duration``
         seconds to wait between two rounds.
     ``pattern``, ``hostname``
@@ -574,6 +589,14 @@ class Fcc:
 
         # MD5 of the command line -> command line, of all considered commands
         self.processed_commands: Dict[str, str] = {}
+
+        # statistics for print_status; the per-round ones are reset by run
+        self.round_number = 0
+        self.round_start = 0.0
+        self.matched_files = 0
+        self.rule_matches: Counter[str] = Counter()
+        self.rule_new_commands: Counter[str] = Counter()
+        self.last_finished = 0
         print("using syslog as log.")
 
     def set_parameter(self, key: str, value: Any) -> None:
@@ -637,10 +660,13 @@ class Fcc:
         matching_rules = match_file_to_rules(file_details, self.rules, hostname=self.hostname)
 
         if matching_rules:
+            self.matched_files += 1
             logger.debug(
                 "found {0} rules matching rule(s) for file '{1}'.".format(len(matching_rules), file_path))
 
         for rule in matching_rules:
+            rule_label = describe_rule(rule)
+            self.rule_matches[rule_label] += 1
             output_dir = os.path.normpath("{0}/{1}".format(file_dir, rule["converterDir"]))
 
             # create the directory in the python way
@@ -664,10 +690,62 @@ class Fcc:
 
             if command_md5 not in self.processed_commands:
                 self.processed_commands[command_md5] = command
+                self.rule_new_commands[rule_label] += 1
                 if self.parameters['exec']:
                     self.pool.map_async(execute_command, [command],
                                         callback=lambda result: logger.info("callback {0}".format(result)))
                     logger.info("added|cmd='{}' to pool".format(command))
+
+    def print_status(self, n_files: int, crawl_time: float) -> None:
+        """
+        Print the configuration, the applied rules and the job numbers of the
+        current round; called by :meth:`run` in ``loop`` mode.
+
+        A finished job is one whose command has ended, successfully or not.
+
+        :param n_files: number of files found by the crawler.
+        :param crawl_time: duration of the crawling in seconds.
+        """
+        parameters = self.parameters
+        time_format = "%Y-%m-%d %H:%M:%S"
+        now = time.time()
+        new = sum(self.rule_new_commands.values())
+        total = len(self.processed_commands)
+
+        lines = ["=== fcc status | round {0} | {1} | host {2} ===".format(
+                     self.round_number, time.strftime(time_format, time.localtime(now)), self.hostname),
+                 "config : min_time_diff={0}s ({1:.4g} min)  max_time_diff={2}s ({3:.4g} days)".format(
+                     parameters['min_time_diff'], parameters['min_time_diff'] / 60,
+                     parameters['max_time_diff'], parameters['max_time_diff'] / 86400),
+                 "         exec={0}  ncpu={1}  sleep_duration={2}s".format(
+                     parameters['exec'], parameters['ncpu'], parameters['sleep_duration']),
+                 "time   : round started {0}  next round {1}".format(
+                     time.strftime(time_format, time.localtime(self.round_start)),
+                     time.strftime(time_format, time.localtime(now + parameters['sleep_duration']))),
+                 "round  : {0} files crawled in {1:.1f}s, {2} matched a rule".format(
+                     n_files, crawl_time, self.matched_files),
+                 "rules  : {0} of {1} rules applied".format(len(self.rule_matches), len(self.rules))]
+
+        if self.rule_matches:
+            lines.append("         matched     new  rule")
+            for label, matches in self.rule_matches.most_common():
+                lines.append("         {0:>7} {1:>7}  {2}".format(matches, self.rule_new_commands[label], label))
+
+        if parameters['exec']:
+            pending = len(self.pool._cache)  # type: ignore[attr-defined]
+            finished = total - pending
+            jobs = ["this round: {0} submitted, {1} finished".format(new, finished - self.last_finished),
+                    "total: {0} submitted, {1} finished, {2} pending (running or queued)".format(
+                        total, finished, pending)]
+            self.last_finished = finished
+        else:
+            jobs = ["this round: {0} new commands (not executed)".format(new),
+                    "total: {0} commands in '{1}'".format(total, parameters['output_file'])]
+        lines.append("jobs   : " + jobs[0])
+        lines.append("         " + jobs[1])
+
+        print("\n".join(lines), flush=True)
+        logger.info("status|round={0}|{1}|{2}".format(self.round_number, *jobs))
 
     def run(self) -> bool:
         """
@@ -702,6 +780,12 @@ class Fcc:
             sys.exit(1)
 
         while True:
+            self.round_number += 1
+            self.round_start = time.time()
+            self.matched_files = 0
+            self.rule_matches.clear()
+            self.rule_new_commands.clear()
+
             logger.info("number of pending jobs in queue is {}.".format(
                 len(self.pool._cache.keys())))  # type: ignore[attr-defined]
             self.rules = self.read_config(self.parameters['config_url']) or []
@@ -711,7 +795,9 @@ class Fcc:
             start_time = time.time()
 
             # TODO(cp): filter files by self.parameters['pattern']
-            for file_path in crawler.crawl():
+            files = crawler.crawl()
+            crawl_time = time.time() - start_time
+            for file_path in files:
                 self.process(file_path)
 
             logger.info("matching done|time={0:.2f} seconds.".format(time.time() - start_time))
@@ -728,6 +814,7 @@ class Fcc:
             if not self.parameters['loop']:
                 return True
 
+            self.print_status(len(files), crawl_time)
             logger.info("sleeping||for {0} seconds ...".format(self.parameters['sleep_duration']))
             time.sleep(self.parameters['sleep_duration'])
 

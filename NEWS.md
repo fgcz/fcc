@@ -1,5 +1,11 @@
 # fcc NEWS
 
+## 2026-12-23
+
+- With `--loop`, `fcc.py` prints a status after each round: age limits and
+  other settings, applied rules, and the number of submitted, finished and
+  pending jobs.
+
 ## 2026-12-15
 
 ### Type annotations
