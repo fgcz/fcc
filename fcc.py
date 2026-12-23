@@ -122,8 +122,7 @@ Rule = Dict[str, str]
 #: Name of the pid file in :func:`tempfile.gettempdir`, which marks a running fcc.
 PID_FILE_NAME = "fcc.pid"
 
-
-def create_logger(name: str = "fcc", address: Tuple[str, int] = ("130.60.193.21", 514)) -> logging.Logger:
+def create_logger(name="fcc", address=("130.60.193.35", 514)):
     """
     Create a logger that sends its records to a syslog server.
 
@@ -206,23 +205,26 @@ class FgczCrawler:
         found: List[str] = []
 
         try:
-            entries = os.listdir(path)
-        except OSError:
-            print(path)
-            return found
+            file_list0 = os.listdir(path)
+        except:
+            print (path)
+            raise("can not list dir")
 
-        for entry in filter(self.regexes[depth].match, entries):
-            entry_path = os.path.normpath("{0}/{1}".format(path, entry))
-            if os.path.isdir(entry_path) and depth < len(self.regexes) - 1:
-                found.extend(self._walk(entry_path, depth + 1))
-            elif os.path.exists(entry_path):
-                found.append(entry_path)
+        file_list1 = list(filter(self.regex_list[idx].match, file_list0))
 
-        found = [f for f in found if os.path.isfile(f) or os.path.isdir(f)]
+        for f in file_list1:
+            new_path = os.path.normpath("{0}/{1}".format(path, f))
+            if os.path.isdir(new_path) and idx < len(self.regex_list) - 1:
+                res.extend(self.dfs_(new_path, idx + 1))
+            elif os.path.exists(new_path):
+                res.append(new_path)
+        
+        
+	#logger.info("min_time_diff={}".format(self.para['min_time_diff']))
+        res = list(filter(lambda f: os.path.isfile(f) or os.path.isdir(f), res))
         try:
-            now = time.time()
-            found = [f for f in found
-                     if self.min_time_diff < now - os.path.getctime(f) < self.max_time_diff]
+            res = list(filter(lambda f: time.time() - os.path.getctime(f) > self.para[
+                     'min_time_diff'] and time.time() - os.path.getctime(f) < self.para['max_time_diff'], res))
         except:
             print("DEBUG filter1: {}".format(sys.exc_info()[0]))
             raise
@@ -552,6 +554,31 @@ class Fcc:
         converter_control.set_parameter('output_file', 'runme.bat')
         converter_control.run()
     """
+    parameters = {'config_url': "http://fgcz-ms.uzh.ch/config/fcc_config.xml",
+                 'crawl_pattern': ['/srv/www/htdocs/Data2San/',
+                        'p[0-9]{2,5}', 'Metabolomics',
+                        '(GCT)_[0-9]',
+                        '[a-z]{3,18}_[0-9]{8}(_[-a-zA-Z0-9_]{0,100}){0,1}',
+                        '[-a-zA-Z0-9_]+.(raw|RAW|wiff|wiff\.scan)'],
+                 'nCPU': None,
+                 'max_time_diff': 60 * 60 * 24 * 7 * 4,
+                 'sleepDuration': 600,
+                 'min_time_diff': 300,
+                 'loop': False,
+                 'exec': False}
+
+    myProcessId = os.getpid()
+    myHostname = "{0}".format(socket.gethostbyaddr(socket.gethostname())[0].split('.')[0])
+
+    signal.signal(signal.SIGINT, signal_handler)
+    myRootDir = None
+    myOutputFile = None
+    myPattern = ".*"
+    matchingRules = list()
+    converterOutputs = list()
+
+    # to save MD5 of all considered commandline
+    processedCmdMD5Dict = dict()
 
     # old parameter names (still used by fcc_run_*.py) -> current names
     LEGACY_PARAMETER_NAMES = {'myOutputFile': 'output_file',
@@ -800,7 +827,12 @@ class Fcc:
             for file_path in files:
                 self.process(file_path)
 
-            logger.info("matching done|time={0:.2f} seconds.".format(time.time() - start_time))
+            #map(lambda x: self.process(x), ffff)
+            for f in crawler.run:
+                #print(f)
+                self.process(f)
+
+            logger.info("matching done|time={0:.2f} seconds.".format(time.time() - tStart))
 
             if not self.parameters['exec']:
                 with open(self.parameters['output_file'], 'w') as output:
@@ -823,6 +855,6 @@ if __name__ == "__main__":
     try:
         import yaml
         fcc = Fcc()
-        print(yaml.dump(fcc.read_config(url='http://fgcz-data.uzh.ch/config/fcc_config.xml')))
+        print(yaml.dump(fcc.read_config(url='https://fgcz-data.uzh.ch/config/fcc_config.xml')))
     except:
         print("yaml does not seems to run. exit")

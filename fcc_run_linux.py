@@ -82,29 +82,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     try:
-        converter_control = fcc.Fcc()
+        opts, args = getopt.getopt(sys.argv[1:], "hoepl", [
+                                   "help", "output=", "exec", "pattern=", "loop", "hostname=", "ncpu="])
+    except getopt.GetoptError as err:
+        print (str(err))
+        sys.exit(2)
 
-        if args.output is not None:
-            converter_control.set_parameter('output_file', args.output)
-        if args.pattern is not None:
-            converter_control.set_parameter('pattern', args.pattern)
-        if args.hostname is not None:
-            converter_control.set_parameter('hostname', args.hostname)
-        if args.ncpu is not None:
-            converter_control.set_parameter('ncpu', args.ncpu)
-        converter_control.set_parameter('exec', args.exec)
-        converter_control.set_parameter('loop', args.loop)
+    fcc = fcc.Fcc()
 
-        converter_control.set_parameter('crawl_pattern', CRAWL_PATTERN)
-        converter_control.set_parameter('min_time_diff', MIN_TIME_DIFF)
-        converter_control.set_parameter('max_time_diff', MAX_TIME_DIFF)
+    for o, value in opts:
+        if o == "--output":
+            fcc.set_para('myOutputFile', value)
+        elif o == "--exec":
+            fcc.set_para('exec', True)
+        elif o == "--loop":
+            fcc.set_para('loop', True)
+        elif o == "--pattern":
+            fcc.set_para('myPattern', value)
+        elif o == "--hostname":
+            fcc.set_para('hostname', value)
+        elif o == "--ncpu":
+            fcc.set_para('ncpu',  int(value))
+        elif o in ("--help"):
+            usage()
+            sys.exit(0)
+        else:
+            usage()
+            sys.exit(1)
 
-        converter_control.run()
-    finally:
-        remove_pid_file(pid_file)
+    crawl_pattern = ['/srv/www/htdocs/Data2San/',
+        'p[0-9]{2,6}', '(Proteomics|Metabolomics)',
+        '(RAPIFLEXIMG|TIMSTOFULTRA|TIMSTOF|TIMSTOFFLEX|TIMSTOFFLEXIMG|ASCEND|ASTRAL|EXPLORIS|QEXACTIVEHF|FUSION|QEXACTIVEHFX|LUMOS|QDA|GCT|G2HD|G2SI)_[0-9]',
+        '[a-z]{2,18}_[0-9]{8}(_[-a-zA-Z0-9_]{0,100}){0,1}',
+        '[-a-zA-Z0-9_]+.(d|raw|RAW|wiff|wiff\.scan)']
 
-    return 0
+    fcc.set_para('crawl_pattern', crawl_pattern)
+    fcc.set_para('min_time_diff', 3600 * 2)
+    fcc.set_para('max_time_diff', 3600 * 24 * 20)
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+    fcc.run()
+    unlink_pidfile()
