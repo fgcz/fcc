@@ -14,14 +14,14 @@ from typing import List, Optional
 import fcc
 
 CRAWL_PATTERN = [r'/srv/www/htdocs/Data2San/',
-                 r'p[0-9]{2,4}',
+                 r'p[0-9]{4,6}',
                  r'(Proteomics|Metabolomics)',
-                 r'(TIMSTOF|EXPLORIS|QEXACTIVEHF|FUSION|QEXACTIVEHFX|LUMOS|QDA|GCT|G2HD|G2SI)_[0-9]',
+                 r'(RAPIFLEXIMG|TIMSTOFULTRA|TIMSTOF|TIMSTOFFLEX|TIMSTOFFLEXIMG|ASCEND|ASTRAL|EXPLORIS|QEXACTIVEHF|FUSION|QEXACTIVEHFX|LUMOS|QDA|GCT|G2HD|G2SI)_[0-9]',
                  r'[a-z]{2,18}_[0-9]{8}(_[-a-zA-Z0-9_]{0,100}){0,1}',
                  r'[-a-zA-Z0-9_]+.(d|raw|RAW|wiff|wiff\.scan)']
 
 MIN_TIME_DIFF = 3600  # one hour
-MAX_TIME_DIFF = 3600 * 24 * 30 * 6  # six months
+MAX_TIME_DIFF = 3600 * 24 * 30 * 1  # secs * hours * days * months
 
 
 def get_pid_file() -> str:
