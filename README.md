@@ -190,6 +190,49 @@ in the docstrings, see `pydoc fcc`.
 - `mypy --strict fcc.py fcc_run_linux.py` passes.
 - Changes are listed in [NEWS.md](NEWS.md).
 
+### Classes in `fcc.py`
+
+```
+┌───────────────────────────────────┐
+│ Fcc                               │
+├───────────────────────────────────┤
+│ parameters         : dict         │
+│ hostname           : str          │
+│ rules              : list[Rule]   │
+│ pool               : Pool         │
+│ processed_commands : dict         │
+│ round_number       : int          │
+│ round_start        : float        │
+│ matched_files      : int          │
+│ rule_matches       : Counter      │
+│ rule_new_commands  : Counter      │
+│ last_finished      : int          │
+├───────────────────────────────────┤
+│ set_parameter()  (alias set_para) │
+│ read_config()                     │
+│ process()                         │
+│ print_status()                    │
+│ run()                             │
+└────────┬─────────────────┬────────┘
+         │ run() creates   │ run() creates,
+         │ (local)         │ kept in self.pool
+         ▼                 ▼
+┌──────────────────┐  ┌──────────────────────┐
+│ FgczCrawler      │  │ multiprocessing.Pool │
+├──────────────────┤  ├──────────────────────┤
+│ patterns         │  │ workers run          │
+│ regexes          │  │ execute_command()    │
+│ min_time_diff    │  └──────────────────────┘
+│ max_time_diff    │
+│ min_size         │
+├──────────────────┤
+│ crawl()          │
+│ _walk()          │
+└──────────────────┘
+```
+
+`Rule` is not a class but an alias for `Dict[str, str]`.
+
 ## TODO
 
 - provide a command line argument for the log file name and the syslog
@@ -211,9 +254,6 @@ Christian Panse <cp@fgcz.ethz.ch>
 
 ## Reference
 
-Barkow-Oesterreicher S, Türker C, Panse C.
-FCC - An automated rule-based processing tool for life science data.
-Source Code Biol Med. 2013;8(1):3.
-[doi:10.1186/1751-0473-8-3](https://doi.org/10.1186/1751-0473-8-3),
-[PMC3614436](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC3614436/),
-PMID: 23311610
+Barkow-Oesterreicher S, Türker C, Panse C (2013). FCC – An automated
+rule-based processing tool for life science data. *Source Code Biol Med* 8:3.
+<https://doi.org/10.1186/1751-0473-8-3>
